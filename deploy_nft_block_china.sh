@@ -228,7 +228,15 @@ init_base_table() {
     #    - ct state established,related: 放行发回给客户端的回程数据包
     #    - ip daddr @china_ipv4: 阻止本机主动连接中国境内目标
     # 3. forward 链: 阻止经本机转发往中国目标的流量 (针对 TUN/WireGuard 等模式)
-    cat << 'NFT_BASE' | nft -f -
+    # 原子清空已有链规则后再重建，避免重复执行/定时更新时规则叠加
+    {
+        if nft list chain inet geo_block output >/dev/null 2>&1; then
+            echo "flush chain inet geo_block output"
+        fi
+        if nft list chain inet geo_block forward >/dev/null 2>&1; then
+            echo "flush chain inet geo_block forward"
+        fi
+        cat << 'NFT_BASE'
 table inet geo_block {
     set whitelist_ipv4 {
         type ipv4_addr
@@ -281,6 +289,7 @@ table inet geo_block {
     }
 }
 NFT_BASE
+    } | nft -f -
 }
 
 format_nft_elements() {
