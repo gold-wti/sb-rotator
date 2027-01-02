@@ -1273,7 +1273,7 @@ EOF
 
     create_qos_core_script
     setup_qos_systemd
-    "${QOS_CORE_SCRIPT}" start
+    systemctl restart proxy-qos.service
     "${QOS_CORE_SCRIPT}" status
 }
 
@@ -1953,8 +1953,57 @@ EOF
 
     create_abuse_core_script
     setup_abuse_systemd
-    "${ABUSE_CORE_SCRIPT}" start
+    systemctl restart anti-abuse.service
     "${ABUSE_CORE_SCRIPT}" status
+}
+
+# 非交互一键安装默认「标准防护 - 开发者兼容宽松模式」防滥用安全盾
+do_abuse_install_default() {
+    log_title "自动配置「防滥用安全盾 (默认宽松 / 开发者兼容模式)」"
+    check_root
+    install_dependencies
+
+    mkdir -p "${ABUSE_DIR}"
+    chmod 750 "${ABUSE_DIR}"
+    touch "${ABUSE_WHITELIST_IPV4}" "${ABUSE_WHITELIST_IPV6}" "${ABUSE_WHITELIST_PORTS}"
+    chmod 640 "${ABUSE_WHITELIST_IPV4}" "${ABUSE_WHITELIST_IPV6}" "${ABUSE_WHITELIST_PORTS}"
+
+    cat << 'EOF' > "${ABUSE_CONFIG_FILE}"
+# /etc/anti-abuse/abuse.env - 代理节点防滥用安全盾配置 (默认宽松/开发者兼容模式)
+OPS_MODE="ratelimit"
+OPS_DST_RATE="10"
+OPS_DST_BURST="15"
+OPS_GLOBAL_RATE="60"
+OPS_GLOBAL_BURST="90"
+SYN_DST_RATE="100"
+SYN_DST_BURST="200"
+SCAN_TCP_RATE="100"
+SCAN_TCP_BURST="200"
+UDP_NEW_RATE="80"
+UDP_NEW_BURST="150"
+ICMP_RATE="10"
+ICMP_BURST="20"
+ENABLE_LOG="1"
+LOG_RATE="5/minute"
+BLOCK_BT_PORTS="1"
+EOF
+    chmod 640 "${ABUSE_CONFIG_FILE}"
+
+    create_abuse_core_script
+    setup_abuse_systemd
+    systemctl restart anti-abuse.service
+    "${ABUSE_CORE_SCRIPT}" status
+}
+
+# 一键双装: 国内 IP 出站屏蔽 (BGP精准源) + 防滥用安全盾 (默认宽松模式)
+do_install_bundle() {
+    do_install
+    do_abuse_install_default
+    echo -e "
+${GREEN}================================================================${NC}"
+    echo -e "${GREEN} 一键双装完成！国内 IP 屏蔽 (geo_block) + 防滥用安全盾 (anti_abuse) 均已激活！${NC}"
+    echo -e "${GREEN}================================================================${NC}
+"
 }
 
 do_abuse_uninstall() {
@@ -2030,7 +2079,7 @@ show_menu() {
     echo -e "防滥用盾 (anti_abuse): 状态:[${abuse_status}]${abuse_summary}"
     echo -e "共存架构: 三表独立 (proxy_qos -150 / anti_abuse -10 / geo_block 0)，零冲突"
     echo -e "${CYAN}------------------- [ 模块一: 国内 IP 出站屏蔽 ] -------------------${NC}"
-    echo -e "  ${BOLD}1.${NC}  安装 / 重新安装国内 IP 拦截服务"
+    echo -e "  ${BOLD}1.${NC}  ${GREEN}[一键推荐]${NC} 安装/更新 国内 IP 屏蔽 + 防滥用安全盾 (默认宽松模式)"
     echo -e "  ${BOLD}2.${NC}  卸载国内 IP 拦截服务"
     echo -e "  ${BOLD}3.${NC}  查看国内 IP 拦截状态与统计"
     echo -e "  ${BOLD}4.${NC}  手动立即拉取更新中国 IP 列表"
@@ -2058,7 +2107,7 @@ show_menu() {
 
     case "$menu_choice" in
         1)
-            do_install
+            do_install_bundle
             ;;
         2)
             read -r -p "确定要彻底卸载国内 IP 拦截服务吗？[y/N]: " confirm_un
@@ -2204,6 +2253,9 @@ main() {
     local action="${1:-menu}"
     case "$action" in
         1|install|--install)
+            do_install_bundle
+            ;;
+        geo-only)
             do_install
             ;;
         2|uninstall|--uninstall)
