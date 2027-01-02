@@ -135,7 +135,17 @@ is_abuse_running() {
 
 # 3. 安装依赖包
 install_dependencies() {
-    log_info "正在检查并安装必要系统依赖 (nftables, curl, systemd, gawk)..."
+    log_info "正在检查并安装必要系统依赖 (nftables, curl, systemd, gawk, iproute2)..."
+
+    if command -v nft >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 && command -v gawk >/dev/null 2>&1 && command -v tc >/dev/null 2>&1; then
+        log_info "核心依赖 (nft, curl, gawk, tc) 已全部就绪，跳过包管理器安装。"
+        if systemctl is-enabled nftables >/dev/null 2>&1; then
+            log_info "系统原生 nftables 服务已激活。"
+        else
+            systemctl enable nftables >/dev/null 2>&1 || true
+        fi
+        return 0
+    fi
 
     if command -v apt-get >/dev/null 2>&1; then
         export DEBIAN_FRONTEND=noninteractive
