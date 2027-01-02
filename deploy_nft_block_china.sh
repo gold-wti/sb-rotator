@@ -1335,8 +1335,8 @@ load_config() {
     OPS_MODE="${OPS_MODE:-ratelimit}"
     OPS_DST_RATE="${OPS_DST_RATE:-10}"
     OPS_DST_BURST="${OPS_DST_BURST:-15}"
-    OPS_GLOBAL_RATE="${OPS_GLOBAL_RATE:-40}"
-    OPS_GLOBAL_BURST="${OPS_GLOBAL_BURST:-60}"
+    OPS_GLOBAL_RATE="${OPS_GLOBAL_RATE:-60}"
+    OPS_GLOBAL_BURST="${OPS_GLOBAL_BURST:-90}"
 
     SYN_DST_RATE="${SYN_DST_RATE:-100}"
     SYN_DST_BURST="${SYN_DST_BURST:-200}"
@@ -1554,14 +1554,20 @@ NFT_SETS
         meta l4proto icmpv6 icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-query, mld-listener-report, mld-listener-done } accept
         udp dport { 67, 68, 546, 547 } accept
 
-        # 3. 最高优强封云商元数据接口 (防 SSRF 窃取 IAM 凭证)
+        # 3. 兼容全云商基础服务: 放行云商元数据/私有内网上的 DNS(53) 与 NTP(123)
+        #    (例如 GCP 复用 169.254.169.254 作为内部 DNS/NTP，AWS 复用 169.254.169.253/123)
+        ip daddr { 169.254.169.254, 100.100.100.200 } meta l4proto { tcp, udp } th dport { 53, 123 } accept
+        ip daddr @private_ipv4 meta l4proto { tcp, udp } th dport { 53, 123 } accept
+        ip6 daddr @private_ipv6 meta l4proto { tcp, udp } th dport { 53, 123 } accept
+
+        # 4. 最高优强封云商元数据接口 (80/443 等非 DNS/NTP 端口，防 SSRF 窃取 IAM 凭证)
         ip daddr { 169.254.169.254, 100.100.100.200 } jump act_block_meta
 
-        # 4. 放行自动探测的网关/DNS 及用户白名单目标 IP
+        # 5. 放行自动探测的网关/DNS 及用户白名单目标 IP
         ip daddr @allow_ipv4 accept
         ip6 daddr @allow_ipv6 accept
 
-        # 5. 封禁私有内网横向渗透扫描
+        # 6. 封禁私有内网横向渗透扫描
         ip daddr @private_ipv4 jump act_block_lan
         ip6 daddr @private_ipv6 jump act_block_lan
 NFT_OUT_TOP
@@ -1859,8 +1865,8 @@ do_abuse_install() {
     local ops_mode="ratelimit"
     local ops_dst_rate="10"
     local ops_dst_burst="15"
-    local ops_global_rate="40"
-    local ops_global_burst="60"
+    local ops_global_rate="60"
+    local ops_global_burst="90"
     local syn_dst_rate="100"
     local syn_dst_burst="200"
     local scan_tcp_rate="100"
