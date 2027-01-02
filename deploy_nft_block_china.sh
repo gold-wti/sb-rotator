@@ -5,10 +5,11 @@
 # 核心功能:
 #   1. 阻止本机主动访问中国大陆目标 IP (table inet geo_block, Outbound/Forward 阻断)
 #   2. 绝对不影响国内客户端连入本机 (Inbound 完全放行，支持中国 IP 连入代理与 SSH)
-#   3. 集成「单用户蓄水池令牌桶 + HTB/CAKE 分层限速」(table inet proxy_qos)
-#      - 两个模块独立 nftables 表与 systemd 服务，彻底解耦、零冲突、互不覆盖
-#   4. 开机自启动热恢复规则与每日定时更新中国 IPv4/IPv6 段 (systemd service/timer)
-#   5. 交互式全功能菜单 (屏蔽管理 + 蓄水池限速预设/自定义/状态/启停/卸载)
+#   3. 集成「单用户蓄水池令牌桶 + HTB/CAKE 分层限速」(table inet proxy_qos, priority -150)
+#   4. 集成「防滥用安全盾」(table inet anti_abuse, priority -10):
+#      - 全封邮件端口(25/465/587/2525)、阻断云元数据与私有内网 SSRF、封禁高危渗透/数据库/BT端口
+#      - 敏感运维端口(22/3389/5900)支持开发者兼容限频或全封；宽松单目标 SYN/扫描/UDP 限频 + 审计日志
+#   5. 三大模块独立 nftables 表与 systemd 服务，彻底解耦、零冲突、互不覆盖
 # ==============================================================================
 
 set -euo pipefail
@@ -45,6 +46,17 @@ QOS_CORE_SCRIPT="/usr/local/bin/proxy-qos-ctl.sh"
 QOS_CLI_LINK="/usr/local/bin/proxy-qos"
 QOS_SYSTEMD_SERVICE="/etc/systemd/system/proxy-qos.service"
 QOS_MODULES_FILE="/etc/modules-load.d/99-proxy-qos.conf"
+
+# 防滥用安全盾 (anti_abuse) 独立目录与服务 (与 geo_block、proxy_qos 彻底解耦)
+ABUSE_DIR="/etc/anti-abuse"
+ABUSE_CONFIG_FILE="${ABUSE_DIR}/abuse.env"
+ABUSE_NFT_FILE="${ABUSE_DIR}/anti_abuse.nft"
+ABUSE_WHITELIST_IPV4="${ABUSE_DIR}/whitelist_ipv4.txt"
+ABUSE_WHITELIST_IPV6="${ABUSE_DIR}/whitelist_ipv6.txt"
+ABUSE_WHITELIST_PORTS="${ABUSE_DIR}/whitelist_ports.txt"
+ABUSE_CORE_SCRIPT="/usr/local/bin/anti-abuse-ctl.sh"
+ABUSE_CLI_LINK="/usr/local/bin/anti-abuse"
+ABUSE_SYSTEMD_SERVICE="/etc/systemd/system/anti-abuse.service"
 
 log_info() {
     echo -e "${GREEN}[INFO]${NC} $1"
@@ -99,6 +111,22 @@ is_qos_installed() {
 
 is_qos_running() {
     if command -v nft >/dev/null 2>&1 && nft list table inet proxy_qos >/dev/null 2>&1; then
+        return 0
+    else
+        return 1
+    fi
+}
+
+is_abuse_installed() {
+    if [[ -f "${ABUSE_CORE_SCRIPT}" && -f "${ABUSE_CONFIG_FILE}" && -f "${ABUSE_SYSTEMD_SERVICE}" ]]; then
+        return 0
+    else
+        return 1
+    fi
+}
+
+is_abuse_running() {
+    if command -v nft >/dev/null 2>&1 && nft list table inet anti_abuse >/dev/null 2>&1; then
         return 0
     else
         return 1
@@ -1258,15 +1286,689 @@ do_qos_uninstall() {
     log_info "蓄水池限速策略已彻底卸载，table inet geo_block (如已安装) 未受任何影响。"
 }
 
+
+# ==============================================================================
+# 模块三: 防滥用安全盾 (table inet anti_abuse, priority -10)
+# 架构隔离: 独立表/目录/服务，绝不 flush ruleset，与 geo_block / proxy_qos 零冲突
+# ==============================================================================
+
+create_abuse_core_script() {
+    log_info "生成防滥用安全盾核心控制脚本: ${ABUSE_CORE_SCRIPT}"
+
+    cat << 'ABUSE_CTL_EOF' > "${ABUSE_CORE_SCRIPT}"
+#!/usr/bin/env bash
+# ==============================================================================
+# anti-abuse-ctl.sh - 代理节点出站防滥用安全盾 (table inet anti_abuse)
+# 核心能力:
+#   1. 全封泛滥邮件端口 (TCP 25, 465, 587, 2525)
+#   2. 强封云元数据 (169.254.169.254 / 100.100.100.200) 与私有内网横向扫描
+#      (自动放行默认网关、系统真实 DNS、AWS 时间服务、DHCP 与 IPv6 NDP，绝不断网)
+#   3. 封禁高危渗透/数据库/SMB/UDP反射放大与常见 BT 端口
+#   4. 敏感运维端口 (22, 3389, 5900) 支持「开发者兼容限频」或「严格全封」
+#   5. 宽松单目标 SYN / 端口扫描 / UDP Flood / ICMP 限频，兼顾正常多用户与防攻击
+#   6. 独立限频审计日志 ([ANTI-ABUSE:*]) + 分类拦截计数
+# ==============================================================================
+
+set -euo pipefail
+
+ABUSE_DIR="/etc/anti-abuse"
+ABUSE_CONFIG_FILE="${ABUSE_DIR}/abuse.env"
+ABUSE_NFT_FILE="${ABUSE_DIR}/anti_abuse.nft"
+ABUSE_WHITELIST_IPV4="${ABUSE_DIR}/whitelist_ipv4.txt"
+ABUSE_WHITELIST_IPV6="${ABUSE_DIR}/whitelist_ipv6.txt"
+ABUSE_WHITELIST_PORTS="${ABUSE_DIR}/whitelist_ports.txt"
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[0;33m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+load_config() {
+    if [[ ! -f "${ABUSE_CONFIG_FILE}" ]]; then
+        echo -e "${RED}[ERROR]${NC} 配置文件 ${ABUSE_CONFIG_FILE} 不存在！" >&2
+        exit 1
+    fi
+    # shellcheck source=/dev/null
+    source "${ABUSE_CONFIG_FILE}"
+
+    OPS_MODE="${OPS_MODE:-ratelimit}"
+    OPS_DST_RATE="${OPS_DST_RATE:-10}"
+    OPS_DST_BURST="${OPS_DST_BURST:-15}"
+    OPS_GLOBAL_RATE="${OPS_GLOBAL_RATE:-40}"
+    OPS_GLOBAL_BURST="${OPS_GLOBAL_BURST:-60}"
+
+    SYN_DST_RATE="${SYN_DST_RATE:-100}"
+    SYN_DST_BURST="${SYN_DST_BURST:-200}"
+    SCAN_TCP_RATE="${SCAN_TCP_RATE:-100}"
+    SCAN_TCP_BURST="${SCAN_TCP_BURST:-200}"
+    UDP_NEW_RATE="${UDP_NEW_RATE:-80}"
+    UDP_NEW_BURST="${UDP_NEW_BURST:-150}"
+    ICMP_RATE="${ICMP_RATE:-10}"
+    ICMP_BURST="${ICMP_BURST:-20}"
+
+    ENABLE_LOG="${ENABLE_LOG:-1}"
+    LOG_RATE="${LOG_RATE:-5/minute}"
+    BLOCK_BT_PORTS="${BLOCK_BT_PORTS:-1}"
+}
+
+collect_allow_ips() {
+    local v4_list=()
+    local v6_list=()
+
+    # 1. 自动探测默认网关 IPv4
+    local gw4
+    gw4=$(ip -4 route show default 2>/dev/null | awk '/default/ {for(i=1;i<=NF;i++) if($i=="via") print $(i+1)}' || true)
+    for ip in $gw4; do
+        [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && v4_list+=("$ip")
+    done
+
+    # 2. 自动探测 /etc/resolv.conf 与 systemd-resolved 真实上游 DNS (排除 127.x 和云元数据)
+    local dns_candidates=""
+    if [[ -f /etc/resolv.conf ]]; then
+        dns_candidates+=" $(grep -E '^[[:space:]]*nameserver' /etc/resolv.conf | awk '{print $2}' || true)"
+    fi
+    if command -v resolvectl >/dev/null 2>&1; then
+        dns_candidates+=" $(resolvectl dns 2>/dev/null | sed 's/^[^:]*://' | tr ' ' '\n' | sed 's/%.*$//; s/#.*$//' || true)"
+    fi
+
+    for ip in $dns_candidates; do
+        ip="${ip%%#*}"
+        [[ -z "$ip" ]] && continue
+        [[ "$ip" == 127.* || "$ip" == "::1" || "$ip" == "169.254.169.254" || "$ip" == "100.100.100.200" ]] && continue
+        if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            v4_list+=("$ip")
+        elif [[ "$ip" == *:* ]]; then
+            v6_list+=("$ip")
+        fi
+    done
+
+    # 3. 放行 AWS 时间同步服务 (非元数据)
+    v4_list+=("169.254.169.123")
+
+    # 4. 合并用户自定义白名单 IP
+    if [[ -s "${ABUSE_WHITELIST_IPV4}" ]]; then
+        while IFS= read -r line; do
+            line="${line%%#*}"
+            line=$(echo "$line" | xargs || true)
+            [[ -n "$line" ]] && v4_list+=("$line")
+        done < "${ABUSE_WHITELIST_IPV4}"
+    fi
+    if [[ -s "${ABUSE_WHITELIST_IPV6}" ]]; then
+        while IFS= read -r line; do
+            line="${line%%#*}"
+            line=$(echo "$line" | xargs || true)
+            [[ -n "$line" ]] && v6_list+=("$line")
+        done < "${ABUSE_WHITELIST_IPV6}"
+    fi
+
+    ALLOW_V4_ELEMENTS=$(printf '%s\n' "${v4_list[@]}" 2>/dev/null | sort -u | awk 'NF {if(c++) printf ", "; printf "%s", $0}')
+    ALLOW_V6_ELEMENTS=$(printf '%s\n' "${v6_list[@]}" 2>/dev/null | sort -u | awk 'NF {if(c++) printf ", "; printf "%s", $0}')
+
+    ALLOW_PORT_ELEMENTS=""
+    if [[ -s "${ABUSE_WHITELIST_PORTS}" ]]; then
+        ALLOW_PORT_ELEMENTS=$(awk '{gsub(/#.*/, ""); gsub(/[ \t\r\n]+/, ""); if($0 ~ /^[0-9]+(-[0-9]+)?$/) print $0}' "${ABUSE_WHITELIST_PORTS}" | sort -u | awk 'NF {if(c++) printf ", "; printf "%s", $0}')
+    fi
+}
+
+emit_action_chain() {
+    local name="$1"
+    local tag="$2"
+    local verdict="$3"
+    echo "    chain ${name} {"
+    if [[ "${ENABLE_LOG}" == "1" ]]; then
+        echo "        limit rate ${LOG_RATE} log prefix \"[ANTI-ABUSE:${tag}] \" level warn"
+    fi
+    echo "        counter ${verdict}"
+    echo "    }"
+}
+
+generate_nft_file() {
+    collect_allow_ips
+
+    {
+        cat << 'NFT_HEAD'
+#!/usr/sbin/nft -f
+# Auto-generated by anti-abuse-ctl.sh
+# 仅原子重建 table inet anti_abuse，绝不影响 table inet geo_block / proxy_qos
+
+table inet anti_abuse
+delete table inet anti_abuse
+
+table inet anti_abuse {
+    set private_ipv4 {
+        type ipv4_addr
+        flags interval
+        auto-merge
+        elements = { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 }
+    }
+
+    set private_ipv6 {
+        type ipv6_addr
+        flags interval
+        auto-merge
+        elements = { fc00::/7 }
+    }
+
+    set allow_ipv4 {
+        type ipv4_addr
+        flags interval
+        auto-merge
+NFT_HEAD
+        if [[ -n "${ALLOW_V4_ELEMENTS}" ]]; then
+            echo "        elements = { ${ALLOW_V4_ELEMENTS} }"
+        fi
+        cat << 'NFT_S1'
+    }
+
+    set allow_ipv6 {
+        type ipv6_addr
+        flags interval
+        auto-merge
+NFT_S1
+        if [[ -n "${ALLOW_V6_ELEMENTS}" ]]; then
+            echo "        elements = { ${ALLOW_V6_ELEMENTS} }"
+        fi
+        cat << 'NFT_S2'
+    }
+
+    set allow_ports {
+        type inet_service
+        flags interval
+        auto-merge
+NFT_S2
+        if [[ -n "${ALLOW_PORT_ELEMENTS}" ]]; then
+            echo "        elements = { ${ALLOW_PORT_ELEMENTS} }"
+        fi
+        cat << 'NFT_SETS'
+    }
+
+    # 高危渗透 / 数据库 / 缓存 / 文件共享端口 (正常上网绝不需要)
+    set danger_tcp_ports {
+        type inet_service
+        flags interval
+        elements = { 23, 111, 135, 137-139, 445, 1433, 1521, 3306, 5432, 6379, 9200, 11211, 27017 }
+    }
+
+    # UDP 反射放大与内网发现高危端口
+    set danger_udp_ports {
+        type inet_service
+        flags interval
+        elements = { 17, 19, 111, 135, 137-139, 161, 162, 389, 1900, 11211 }
+    }
+
+    # 动态集合: 敏感运维端口防爆破 (按目标 IP)
+    set ops_per_dst_v4 {
+        type ipv4_addr
+        size 32768
+        flags dynamic,timeout
+        timeout 5m
+    }
+    set ops_per_dst_v6 {
+        type ipv6_addr
+        size 32768
+        flags dynamic,timeout
+        timeout 5m
+    }
+
+    # 动态集合: 单目标 IP 宽松新建 TCP SYN 限频 (防单站 CC/扫目录)
+    set syn_per_dst_v4 {
+        type ipv4_addr
+        size 65535
+        flags dynamic,timeout
+        timeout 2m
+    }
+    set syn_per_dst_v6 {
+        type ipv6_addr
+        size 65535
+        flags dynamic,timeout
+        timeout 2m
+    }
+
+NFT_SETS
+
+        # 独立日志 + 动作子链 (避免 limit 短路导致放行，确保 100% 拦截与精确计数)
+        emit_action_chain "act_block_meta"   "METADATA"    "reject"
+        emit_action_chain "act_block_lan"    "PRIVATE-LAN" "reject"
+        emit_action_chain "act_block_mail"   "MAIL"        "reject"
+        emit_action_chain "act_block_danger" "DANGER-PORT" "reject"
+        emit_action_chain "act_block_bt"     "BT-PORT"     "reject"
+        emit_action_chain "act_block_ops"    "OPS-PORT"    "reject"
+        emit_action_chain "act_drop_syn"     "SYN-LIMIT"   "drop"
+        emit_action_chain "act_drop_scan"    "PORT-SCAN"   "drop"
+        emit_action_chain "act_drop_udp"     "UDP-FLOOD"   "drop"
+        echo "    chain act_drop_icmp {"
+        echo "        counter drop"
+        echo "    }"
+        echo ""
+
+        cat << 'NFT_OUT_TOP'
+    chain output {
+        type filter hook output priority -10; policy accept;
+
+        # 1. 本地回环与已建立/回程连接无条件放行 (永不中断代理与 SSH 入站)
+        oif "lo" accept
+        ct state established,related accept
+
+        # 2. 放行 IPv6 邻居发现 (NDP/MLD) 与 DHCP
+        meta l4proto icmpv6 icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-query, mld-listener-report, mld-listener-done } accept
+        udp dport { 67, 68, 546, 547 } accept
+
+        # 3. 最高优强封云商元数据接口 (防 SSRF 窃取 IAM 凭证)
+        ip daddr { 169.254.169.254, 100.100.100.200 } jump act_block_meta
+
+        # 4. 放行自动探测的网关/DNS 及用户白名单目标 IP
+        ip daddr @allow_ipv4 accept
+        ip6 daddr @allow_ipv6 accept
+
+        # 5. 封禁私有内网横向渗透扫描
+        ip daddr @private_ipv4 jump act_block_lan
+        ip6 daddr @private_ipv6 jump act_block_lan
+NFT_OUT_TOP
+
+        if [[ -n "${ALLOW_PORT_ELEMENTS}" ]]; then
+            cat << 'NFT_ALLOW_P'
+
+        # 6. 放行用户自定义端口白名单
+        meta l4proto { tcp, udp } th dport @allow_ports accept
+NFT_ALLOW_P
+        fi
+
+        cat << 'NFT_OUT_MID'
+
+        # 7. 全封泛滥邮件发送端口 (SMTP / SMTPS / Submission)
+        tcp dport { 25, 465, 587, 2525 } jump act_block_mail
+
+        # 8. 封禁高危渗透 / 数据库 / 缓存 / UDP 反射放大端口
+        tcp dport @danger_tcp_ports jump act_block_danger
+        udp dport @danger_udp_ports jump act_block_danger
+NFT_OUT_MID
+
+        if [[ "${BLOCK_BT_PORTS}" == "1" ]]; then
+            cat << 'NFT_BT'
+
+        # 9. 封禁常见 BT/PT 端口
+        meta l4proto { tcp, udp } th dport { 6881-6889, 6969, 51413 } jump act_block_bt
+NFT_BT
+        fi
+
+        if [[ "${OPS_MODE}" == "block" ]]; then
+            cat << 'NFT_OPS_BLK'
+
+        # 10. 敏感运维端口 (严格模式: 直接封禁出站)
+        tcp dport { 22, 3389, 5900 } jump act_block_ops
+NFT_OPS_BLK
+        else
+            cat << NFT_OPS_LIM
+
+        # 10. 敏感运维端口 (开发者兼容模式: 允许正常 SSH/RDP，严防暴力破解)
+        tcp dport { 22, 3389, 5900 } tcp flags & (fin|syn|rst|ack) == syn add @ops_per_dst_v4 { ip daddr limit rate over ${OPS_DST_RATE}/minute burst ${OPS_DST_BURST} packets } jump act_block_ops
+        tcp dport { 22, 3389, 5900 } tcp flags & (fin|syn|rst|ack) == syn add @ops_per_dst_v6 { ip6 daddr limit rate over ${OPS_DST_RATE}/minute burst ${OPS_DST_BURST} packets } jump act_block_ops
+        tcp dport { 22, 3389, 5900 } tcp flags & (fin|syn|rst|ack) == syn limit rate over ${OPS_GLOBAL_RATE}/minute burst ${OPS_GLOBAL_BURST} packets jump act_block_ops
+NFT_OPS_LIM
+        fi
+
+        cat << NFT_BEHAVIOR
+
+        # 11. 宽松行为防护: 单目标 IP 新建 TCP SYN 限频 (防单站 CC/爆破，不影响多用户正常浏览)
+        tcp flags & (fin|syn|rst|ack) == syn add @syn_per_dst_v4 { ip daddr limit rate over ${SYN_DST_RATE}/second burst ${SYN_DST_BURST} packets } jump act_drop_syn
+        tcp flags & (fin|syn|rst|ack) == syn add @syn_per_dst_v6 { ip6 daddr limit rate over ${SYN_DST_RATE}/second burst ${SYN_DST_BURST} packets } jump act_drop_syn
+
+        # 12. 宽松行为防护: 非标端口整机新建 TCP SYN 限频 (防 Nmap/Masscan 全网扫端口)
+        tcp dport != { 53, 80, 443, 8080, 8443 } tcp flags & (fin|syn|rst|ack) == syn limit rate over ${SCAN_TCP_RATE}/second burst ${SCAN_TCP_BURST} packets jump act_drop_scan
+
+        # 13. 宽松行为防护: 非 53/443 新建 UDP 限频 (防 UDP Flood / BT DHT 泛洪，不伤 QUIC/语音/游戏)
+        ct state new udp dport != { 53, 443 } limit rate over ${UDP_NEW_RATE}/second burst ${UDP_NEW_BURST} packets jump act_drop_udp
+
+        # 14. 出站 ICMP Ping 限频
+        icmp type echo-request limit rate over ${ICMP_RATE}/second burst ${ICMP_BURST} packets jump act_drop_icmp
+        icmpv6 type echo-request limit rate over ${ICMP_RATE}/second burst ${ICMP_BURST} packets jump act_drop_icmp
+    }
+
+    chain forward {
+        type filter hook forward priority -10; policy accept;
+
+        ct state established,related accept
+        ip daddr { 169.254.169.254, 100.100.100.200 } jump act_block_meta
+        ip daddr @allow_ipv4 accept
+        ip6 daddr @allow_ipv6 accept
+        ip daddr @private_ipv4 jump act_block_lan
+        ip6 daddr @private_ipv6 jump act_block_lan
+        tcp dport { 25, 465, 587, 2525 } jump act_block_mail
+        tcp dport @danger_tcp_ports jump act_block_danger
+        udp dport @danger_udp_ports jump act_block_danger
+NFT_BEHAVIOR
+        if [[ "${BLOCK_BT_PORTS}" == "1" ]]; then
+            echo "        meta l4proto { tcp, udp } th dport { 6881-6889, 6969, 51413 } jump act_block_bt"
+        fi
+        if [[ "${OPS_MODE}" == "block" ]]; then
+            echo "        tcp dport { 22, 3389, 5900 } jump act_block_ops"
+        fi
+        echo "    }"
+        echo "}"
+    } > "${ABUSE_NFT_FILE}"
+}
+
+action_start() {
+    load_config
+    modprobe nf_tables nf_conntrack nft_limit 2>/dev/null || true
+
+    generate_nft_file
+    nft -c -f "${ABUSE_NFT_FILE}"
+    nft -f "${ABUSE_NFT_FILE}"
+
+    local mode_label="开发者兼容模式 (22/3389/5900 限频防爆破)"
+    [[ "${OPS_MODE}" == "block" ]] && mode_label="严格模式 (22/3389/5900 直接封禁)"
+
+    echo -e "${GREEN}[SUCCESS]${NC} 防滥用安全盾 (table inet anti_abuse) 已原子加载生效！"
+    echo -e "  * 邮件端口 (25/465/587/2525): 全部封禁"
+    echo -e "  * 云元数据 & 私有内网扫描:    已阻断 (已自动放行本机网关/DNS)"
+    echo -e "  * 敏感运维端口 (22/3389/5900): ${mode_label}"
+    echo -e "  * 宽松行为限频: 单目标SYN=${SYN_DST_RATE}/s(突发${SYN_DST_BURST}) | 非标扫端口=${SCAN_TCP_RATE}/s | 新UDP=${UDP_NEW_RATE}/s"
+    echo -e "  * 审计日志:     $( [[ "${ENABLE_LOG}" == "1" ]] && echo "已开启 (${LOG_RATE})" || echo "已关闭" )"
+}
+
+action_stop() {
+    nft delete table inet anti_abuse 2>/dev/null || true
+    echo -e "${GREEN}[OK]${NC} 已暂停防滥用安全盾 (未影响 geo_block 与 proxy_qos)。"
+}
+
+action_logs() {
+    local lines="${1:-50}"
+    echo -e "${CYAN}================== 最近 ${lines} 条防滥用拦截日志 ==================${NC}"
+    if command -v journalctl >/dev/null 2>&1; then
+        journalctl -k --grep="ANTI-ABUSE" -n "${lines}" --no-pager 2>/dev/null || echo "  (暂无拦截日志)"
+    else
+        dmesg -T 2>/dev/null | grep "ANTI-ABUSE" | tail -n "${lines}" || echo "  (暂无拦截日志)"
+    fi
+    echo -e "${CYAN}===================================================================${NC}"
+}
+
+action_status() {
+    load_config 2>/dev/null || true
+
+    echo -e "${CYAN}==================== 防滥用安全盾 (anti_abuse) 状态 ====================${NC}"
+    if nft list table inet anti_abuse >/dev/null 2>&1; then
+        echo -e "运行状态:   ${GREEN}运行中 (table inet anti_abuse 已加载, priority -10)${NC}"
+    else
+        echo -e "运行状态:   ${RED}未运行 (table inet anti_abuse 不存在)${NC}"
+    fi
+
+    local coexist=""
+    nft list table inet geo_block >/dev/null 2>&1 && coexist+="[geo_block:正常] "
+    nft list table inet proxy_qos >/dev/null 2>&1 && coexist+="[proxy_qos:正常] "
+    echo -e "多表共存:   ${GREEN}${coexist:-无其他模块运行}${NC}"
+
+    if [[ -f "${ABUSE_CONFIG_FILE}" ]]; then
+        echo -e "\n${CYAN}[当前策略配置 (${ABUSE_CONFIG_FILE})]${NC}"
+        echo "  - 邮件端口全封:     TCP 25, 465, 587, 2525"
+        echo "  - 敏感运维端口:     ${OPS_MODE} (22/3389/5900; 限频=${OPS_DST_RATE}/min 单目标, ${OPS_GLOBAL_RATE}/min 整机)"
+        echo "  - 宽松防攻击限频:   单目标SYN=${SYN_DST_RATE}/s(突发${SYN_DST_BURST}) | 非标TCP=${SCAN_TCP_RATE}/s | 非53/443 UDP=${UDP_NEW_RATE}/s"
+        echo "  - 审计日志:         ENABLE_LOG=${ENABLE_LOG} (${LOG_RATE})"
+    fi
+
+    if nft list table inet anti_abuse >/dev/null 2>&1; then
+        echo -e "\n${CYAN}[各类滥用实时拦截统计]${NC}"
+        for pair in \
+            "act_block_mail:垃圾邮件(25/465/587/2525)" \
+            "act_block_meta:云元数据探测(SSRF)" \
+            "act_block_lan:私有内网扫描" \
+            "act_block_danger:高危渗透/数据库/反射端口" \
+            "act_block_bt:BT/PT常见端口" \
+            "act_block_ops:敏感运维端口(22/3389/5900)" \
+            "act_drop_syn:单目标SYN超限(CC/爆破)" \
+            "act_drop_scan:非标端口扫描" \
+            "act_drop_udp:异常UDP泛洪/DHT" \
+            "act_drop_icmp:ICMP Ping泛洪"; do
+            local ch="${pair%%:*}"
+            local label="${pair#*:}"
+            local stat
+            stat=$(nft list chain inet anti_abuse "$ch" 2>/dev/null | grep -oE 'packets [0-9]+ bytes [0-9]+' | head -n 1 || echo "packets 0 bytes 0")
+            printf "  - %-28s %s\n" "${label}:" "${stat}"
+        done
+    fi
+    echo -e "${CYAN}========================================================================${NC}"
+}
+
+action_whitelist() {
+    local op="${1:-}"
+    local target="${2:-}"
+
+    if [[ -z "$op" ]]; then
+        echo "请选择防滥用白名单操作:"
+        echo "  1) 添加放行目标 IP / 网段 (IPv4/IPv6)"
+        echo "  2) 删除放行目标 IP / 网段"
+        echo "  3) 添加放行目标端口 (如 3306 或 587)"
+        echo "  4) 删除放行目标端口"
+        echo "  5) 查看当前白名单"
+        read -r -p "请输入选项 [1-5]: " ch
+        case "$ch" in
+            1) op="add-ip" ;;
+            2) op="del-ip" ;;
+            3) op="add-port" ;;
+            4) op="del-port" ;;
+            5) op="list" ;;
+            *) echo "无效选项"; return 1 ;;
+        esac
+    fi
+
+    case "$op" in
+        list)
+            echo -e "${CYAN}自定义 IPv4 白名单:${NC}"
+            cat "${ABUSE_WHITELIST_IPV4}" 2>/dev/null || echo "  (无)"
+            echo -e "${CYAN}自定义 IPv6 白名单:${NC}"
+            cat "${ABUSE_WHITELIST_IPV6}" 2>/dev/null || echo "  (无)"
+            echo -e "${CYAN}自定义放行端口白名单:${NC}"
+            cat "${ABUSE_WHITELIST_PORTS}" 2>/dev/null || echo "  (无)"
+            return 0
+            ;;
+        add-ip|del-ip)
+            [[ -z "$target" ]] && read -r -p "请输入目标 IP 或 CIDR: " target
+            [[ -z "$target" ]] && { echo "输入不能为空"; return 1; }
+            local f="${ABUSE_WHITELIST_IPV4}"
+            [[ "$target" == *:* ]] && f="${ABUSE_WHITELIST_IPV6}"
+            touch "$f"
+            if [[ "$op" == "add-ip" ]]; then
+                grep -qxF "$target" "$f" || echo "$target" >> "$f"
+                echo -e "${GREEN}[OK]${NC} 已添加白名单 IP: ${target}"
+            else
+                sed -i "\|^${target}$|d" "$f"
+                echo -e "${GREEN}[OK]${NC} 已移除白名单 IP: ${target}"
+            fi
+            action_start
+            ;;
+        add-port|del-port)
+            [[ -z "$target" ]] && read -r -p "请输入端口号 (如 587 或 3306): " target
+            [[ ! "$target" =~ ^[0-9]+(-[0-9]+)?$ ]] && { echo "端口格式无效"; return 1; }
+            touch "${ABUSE_WHITELIST_PORTS}"
+            if [[ "$op" == "add-port" ]]; then
+                grep -qxF "$target" "${ABUSE_WHITELIST_PORTS}" || echo "$target" >> "${ABUSE_WHITELIST_PORTS}"
+                echo -e "${GREEN}[OK]${NC} 已添加放行端口: ${target}"
+            else
+                sed -i "\|^${target}$|d" "${ABUSE_WHITELIST_PORTS}"
+                echo -e "${GREEN}[OK]${NC} 已移除放行端口: ${target}"
+            fi
+            action_start
+            ;;
+        *)
+            echo "用法: $0 whitelist {list | add-ip <IP> | del-ip <IP> | add-port <PORT> | del-port <PORT>}"
+            return 1
+            ;;
+    esac
+}
+
+case "${1:-status}" in
+    start|reload|restart|restore)
+        action_start
+        ;;
+    stop)
+        action_stop
+        ;;
+    status)
+        action_status
+        ;;
+    logs)
+        action_logs "${2:-50}"
+        ;;
+    whitelist)
+        shift
+        action_whitelist "$@"
+        ;;
+    *)
+        echo "用法: $0 {start|reload|stop|status|logs [N]|whitelist}"
+        exit 1
+        ;;
+esac
+ABUSE_CTL_EOF
+
+    chmod 750 "${ABUSE_CORE_SCRIPT}"
+    ln -sf "${ABUSE_CORE_SCRIPT}" "${ABUSE_CLI_LINK}"
+}
+
+setup_abuse_systemd() {
+    cat << EOF > "${ABUSE_SYSTEMD_SERVICE}"
+[Unit]
+Description=Nftables Anti-Abuse Shield for Proxy Node (anti_abuse)
+After=network-online.target nftables.service geo-block.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=${ABUSE_CORE_SCRIPT} start
+ExecStop=${ABUSE_CORE_SCRIPT} stop
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable anti-abuse.service >/dev/null 2>&1 || true
+}
+
+do_abuse_install() {
+    log_title "配置 / 更新「防滥用安全盾 (table inet anti_abuse)」"
+    check_root
+    install_dependencies
+
+    mkdir -p "${ABUSE_DIR}"
+    chmod 750 "${ABUSE_DIR}"
+    touch "${ABUSE_WHITELIST_IPV4}" "${ABUSE_WHITELIST_IPV6}" "${ABUSE_WHITELIST_PORTS}"
+    chmod 640 "${ABUSE_WHITELIST_IPV4}" "${ABUSE_WHITELIST_IPV6}" "${ABUSE_WHITELIST_PORTS}"
+
+    local ops_mode="ratelimit"
+    local ops_dst_rate="10"
+    local ops_dst_burst="15"
+    local ops_global_rate="40"
+    local ops_global_burst="60"
+    local syn_dst_rate="100"
+    local syn_dst_burst="200"
+    local scan_tcp_rate="100"
+    local scan_tcp_burst="200"
+    local udp_new_rate="80"
+    local udp_new_burst="150"
+    local enable_log="1"
+
+    echo -e "请选择防滥用安全策略档位 (均全封邮件 25/465/587/2525、云元数据、私有内网、高危渗透与 BT 端口):"
+    echo -e "  ${BOLD}1.${NC} 标准防护 - 开发者兼容 [推荐] (22/3389/5900 允许出站但限频防爆破 | 宽松防扫/CC限频 | 开启日志)"
+    echo -e "  ${BOLD}2.${NC} 严格模式                     (直接全封 22/3389/5900 出站 | 宽松防扫/CC限频 | 开启日志)"
+    echo -e "  ${BOLD}3.${NC} 自定义限频参数"
+    read -r -p "请输入档位编号 [1-3] (默认 1): " abuse_choice
+    abuse_choice="${abuse_choice:-1}"
+
+    case "$abuse_choice" in
+        1)
+            ops_mode="ratelimit"
+            ;;
+        2)
+            ops_mode="block"
+            ;;
+        3)
+            read -r -p "敏感运维端口 (22/3389/5900) 处理方式 [1=限频防爆破(推荐) / 2=直接封禁] (默认 1): " in_ops
+            if [[ "${in_ops:-1}" == "2" ]]; then
+                ops_mode="block"
+            else
+                ops_mode="ratelimit"
+                read -r -p "单目标 IP 每分钟允许新 SSH/RDP 连接数 [默认 10]: " in_od
+                ops_dst_rate="${in_od:-10}"
+                ops_dst_burst=$(( ops_dst_rate + 5 ))
+            fi
+            read -r -p "单目标 IP 每秒最大新建 TCP SYN 数 (宽松防CC/爆破) [默认 100]: " in_syn
+            syn_dst_rate="${in_syn:-100}"
+            syn_dst_burst=$(( syn_dst_rate * 2 ))
+
+            read -r -p "非标端口整机每秒最大新建 TCP SYN 数 (防全网扫端口) [默认 100]: " in_scan
+            scan_tcp_rate="${in_scan:-100}"
+            scan_tcp_burst=$(( scan_tcp_rate * 2 ))
+
+            read -r -p "非 53/443 每秒最大新建 UDP 流数 (防UDP Flood/BT DHT) [默认 80]: " in_udp
+            udp_new_rate="${in_udp:-80}"
+            udp_new_burst=$(( udp_new_rate * 2 ))
+
+            read -r -p "是否开启低频拦截审计日志 (每类最多 5条/分钟，不撑爆硬盘)? [Y/n]: " in_log
+            if [[ "$in_log" =~ ^[nN]$ ]]; then enable_log="0"; else enable_log="1"; fi
+            ;;
+        *)
+            log_error "无效选项，取消配置。"
+            return 1
+            ;;
+    esac
+
+    cat << EOF > "${ABUSE_CONFIG_FILE}"
+# /etc/anti-abuse/abuse.env - 代理节点防滥用安全盾配置
+OPS_MODE="${ops_mode}"
+OPS_DST_RATE="${ops_dst_rate}"
+OPS_DST_BURST="${ops_dst_burst}"
+OPS_GLOBAL_RATE="${ops_global_rate}"
+OPS_GLOBAL_BURST="${ops_global_burst}"
+SYN_DST_RATE="${syn_dst_rate}"
+SYN_DST_BURST="${syn_dst_burst}"
+SCAN_TCP_RATE="${scan_tcp_rate}"
+SCAN_TCP_BURST="${scan_tcp_burst}"
+UDP_NEW_RATE="${udp_new_rate}"
+UDP_NEW_BURST="${udp_new_burst}"
+ICMP_RATE="10"
+ICMP_BURST="20"
+ENABLE_LOG="${enable_log}"
+LOG_RATE="5/minute"
+BLOCK_BT_PORTS="1"
+EOF
+    chmod 640 "${ABUSE_CONFIG_FILE}"
+
+    create_abuse_core_script
+    setup_abuse_systemd
+    "${ABUSE_CORE_SCRIPT}" start
+    "${ABUSE_CORE_SCRIPT}" status
+}
+
+do_abuse_uninstall() {
+    log_title "卸载防滥用安全盾 (保留 geo_block 与 proxy_qos)"
+    check_root
+
+    systemctl stop anti-abuse.service 2>/dev/null || true
+    systemctl disable anti-abuse.service 2>/dev/null || true
+    if [[ -x "${ABUSE_CORE_SCRIPT}" ]]; then
+        "${ABUSE_CORE_SCRIPT}" stop 2>/dev/null || true
+    else
+        nft delete table inet anti_abuse 2>/dev/null || true
+    fi
+
+    rm -f "${ABUSE_SYSTEMD_SERVICE}" "${ABUSE_CLI_LINK}" "${ABUSE_CORE_SCRIPT}"
+    rm -rf "${ABUSE_DIR}"
+    systemctl daemon-reload 2>/dev/null || true
+
+    log_info "防滥用安全盾已彻底卸载，geo_block 与 proxy_qos (如已安装) 未受任何影响。"
+}
+
 # 10. 交互式菜单展示
 show_menu() {
     clear 2>/dev/null || true
-    echo -e "${CYAN}================================================================${NC}"
-    echo -e "${CYAN}   代理节点 nftables 一体化管理 (国内IP出站屏蔽 + 蓄水池限速)   ${NC}"
-    echo -e "${CYAN}================================================================${NC}"
+    echo -e "${CYAN}====================================================================${NC}"
+    echo -e "${CYAN}  代理节点 nftables 一体化套件 (国内屏蔽 + 蓄水池限速 + 防滥用盾)  ${NC}"
+    echo -e "${CYAN}====================================================================${NC}"
 
-    # 动态显示双模块状态看板
-    local install_status run_status qos_status qos_summary=""
+    # 动态显示三模块状态看板
+    local install_status run_status qos_status qos_summary="" abuse_status abuse_summary=""
     if is_installed; then
         install_status="${GREEN}已安装${NC}"
     else
@@ -1292,27 +1994,50 @@ show_menu() {
         qos_status="${RED}未配置${NC}"
     fi
 
-    echo -e "国内屏蔽 (geo_block): 安装:[${install_status}] | 状态:[${run_status}]"
-    echo -e "蓄水限速 (proxy_qos): 状态:[${qos_status}]${qos_summary}"
-    echo -e "共存架构: 独立 nftables 表 (mangle -150 / filter 0)，彻底解耦零冲突"
+    if is_abuse_running; then
+        abuse_status="${GREEN}运行中${NC}"
+        if [[ -f "${ABUSE_CONFIG_FILE}" ]]; then
+            # shellcheck source=/dev/null
+            source "${ABUSE_CONFIG_FILE}" 2>/dev/null || true
+            local om="兼容限频"
+            [[ "${OPS_MODE:-ratelimit}" == "block" ]] && om="严格封禁"
+            abuse_summary=" (运维端口:${om} | 日志:$( [[ "${ENABLE_LOG:-1}" == "1" ]] && echo "开" || echo "关" ))"
+        fi
+    elif is_abuse_installed; then
+        abuse_status="${YELLOW}已暂停${NC}"
+    else
+        abuse_status="${RED}未配置${NC}"
+    fi
+
+    echo -e "国内屏蔽 (geo_block):  安装:[${install_status}] | 状态:[${run_status}]"
+    echo -e "蓄水限速 (proxy_qos):  状态:[${qos_status}]${qos_summary}"
+    echo -e "防滥用盾 (anti_abuse): 状态:[${abuse_status}]${abuse_summary}"
+    echo -e "共存架构: 三表独立 (proxy_qos -150 / anti_abuse -10 / geo_block 0)，零冲突"
     echo -e "${CYAN}------------------- [ 模块一: 国内 IP 出站屏蔽 ] -------------------${NC}"
-    echo -e "  ${BOLD}1.${NC} 安装 / 重新安装国内 IP 拦截服务"
-    echo -e "  ${BOLD}2.${NC} 卸载国内 IP 拦截服务"
-    echo -e "  ${BOLD}3.${NC} 查看国内 IP 拦截状态与统计"
-    echo -e "  ${BOLD}4.${NC} 手动立即拉取更新中国 IP 列表"
-    echo -e "  ${BOLD}5.${NC} 测试目标 IP 是否会被阻断"
-    echo -e "  ${BOLD}6.${NC} 目标 IP 白名单管理 (添加 / 删除 / 查看)"
-    echo -e "  ${BOLD}7.${NC} 暂停 / 恢复国内 IP 拦截"
+    echo -e "  ${BOLD}1.${NC}  安装 / 重新安装国内 IP 拦截服务"
+    echo -e "  ${BOLD}2.${NC}  卸载国内 IP 拦截服务"
+    echo -e "  ${BOLD}3.${NC}  查看国内 IP 拦截状态与统计"
+    echo -e "  ${BOLD}4.${NC}  手动立即拉取更新中国 IP 列表"
+    echo -e "  ${BOLD}5.${NC}  测试目标 IP 是否会被阻断"
+    echo -e "  ${BOLD}6.${NC}  目标 IP 白名单管理 (添加 / 删除 / 查看)"
+    echo -e "  ${BOLD}7.${NC}  暂停 / 恢复国内 IP 拦截"
     echo -e "${CYAN}------------------- [ 模块二: 蓄水池限速 & QoS ] -------------------${NC}"
-    echo -e "  ${BOLD}8.${NC} 安装 / 修改单用户蓄水池限速策略 (预设 / 自定义)"
-    echo -e "  ${BOLD}9.${NC} 查看蓄水池限速状态、实时计数与 HTB 队列"
+    echo -e "  ${BOLD}8.${NC}  安装 / 修改单用户蓄水池限速策略 (预设 / 自定义)"
+    echo -e "  ${BOLD}9.${NC}  查看蓄水池限速状态、实时计数与 HTB 队列"
     echo -e "  ${BOLD}10.${NC} 暂停 / 恢复蓄水池限速"
-    echo -e "  ${BOLD}11.${NC} 卸载蓄水池限速策略 (不影响国内 IP 屏蔽)"
+    echo -e "  ${BOLD}11.${NC} 卸载蓄水池限速策略 (不影响其他模块)"
+    echo -e "${CYAN}------------------- [ 模块三: 防滥用安全盾 ] -----------------------${NC}"
+    echo -e "  ${BOLD}12.${NC} 安装 / 切换防滥用策略 (全封邮件/内网/高危端口 + 宽松防扫描)"
+    echo -e "  ${BOLD}13.${NC} 查看防滥用状态与各类攻击拦截统计"
+    echo -e "  ${BOLD}14.${NC} 查看防滥用拦截审计日志 (最近 50 条)"
+    echo -e "  ${BOLD}15.${NC} 暂停 / 恢复防滥用安全盾"
+    echo -e "  ${BOLD}16.${NC} 防滥用白名单管理 (放行特定目标 IP 或端口)"
+    echo -e "  ${BOLD}17.${NC} 卸载防滥用安全盾 (不影响其他模块)"
     echo -e "${CYAN}--------------------------------------------------------------------${NC}"
-    echo -e "  ${BOLD}0.${NC} 退出菜单"
+    echo -e "  ${BOLD}0.${NC}  退出菜单"
     echo -e "${CYAN}====================================================================${NC}"
 
-    read -r -p "请输入选项数字 [0-11]: " menu_choice
+    read -r -p "请输入选项数字 [0-17]: " menu_choice
     echo ""
 
     case "$menu_choice" in
@@ -1392,9 +2117,56 @@ show_menu() {
             fi
             ;;
         11)
-            read -r -p "确定要卸载蓄水池限速策略吗？(不影响国内屏蔽) [y/N]: " confirm_qun
+            read -r -p "确定要卸载蓄水池限速策略吗？(不影响其他模块) [y/N]: " confirm_qun
             if [[ "$confirm_qun" =~ ^[yY]$ ]]; then
                 do_qos_uninstall
+            else
+                echo "已取消卸载。"
+            fi
+            ;;
+        12)
+            do_abuse_install
+            ;;
+        13)
+            if is_abuse_installed; then
+                "${ABUSE_CORE_SCRIPT}" status
+            else
+                log_error "防滥用安全盾尚未配置，请先选择 12 进行安装。"
+            fi
+            ;;
+        14)
+            if is_abuse_installed; then
+                "${ABUSE_CORE_SCRIPT}" logs 50
+            else
+                log_error "防滥用安全盾尚未配置，请先选择 12 进行安装。"
+            fi
+            ;;
+        15)
+            if ! is_abuse_installed; then
+                log_error "防滥用安全盾尚未配置，请先选择 12 进行安装。"
+            elif is_abuse_running; then
+                read -r -p "当前防滥用安全盾正在运行，是否暂停？[y/N]: " confirm_apause
+                if [[ "$confirm_apause" =~ ^[yY]$ ]]; then
+                    "${ABUSE_CORE_SCRIPT}" stop
+                fi
+            else
+                read -r -p "当前防滥用安全盾已暂停，是否恢复？[y/N]: " confirm_aresume
+                if [[ "$confirm_aresume" =~ ^[yY]$ ]]; then
+                    "${ABUSE_CORE_SCRIPT}" start
+                fi
+            fi
+            ;;
+        16)
+            if is_abuse_installed; then
+                "${ABUSE_CORE_SCRIPT}" whitelist
+            else
+                log_error "防滥用安全盾尚未配置，请先选择 12 进行安装。"
+            fi
+            ;;
+        17)
+            read -r -p "确定要卸载防滥用安全盾吗？(不影响其他模块) [y/N]: " confirm_aun
+            if [[ "$confirm_aun" =~ ^[yY]$ ]]; then
+                do_abuse_uninstall
             else
                 echo "已取消卸载。"
             fi
@@ -1404,7 +2176,7 @@ show_menu() {
             exit 0
             ;;
         *)
-            echo -e "${RED}输入无效，请输入数字 0 到 11。${NC}"
+            echo -e "${RED}输入无效，请输入数字 0 到 17。${NC}"
             ;;
     esac
 }
@@ -1474,6 +2246,48 @@ main() {
         11|qos-uninstall)
             do_qos_uninstall
             ;;
+        12|abuse-install)
+            do_abuse_install
+            ;;
+        13|abuse-status)
+            if is_abuse_installed; then
+                "${ABUSE_CORE_SCRIPT}" status
+            else
+                log_error "防滥用安全盾尚未配置。"
+            fi
+            ;;
+        14|abuse-logs)
+            if is_abuse_installed; then
+                "${ABUSE_CORE_SCRIPT}" logs "${2:-50}"
+            else
+                log_error "防滥用安全盾尚未配置。"
+            fi
+            ;;
+        abuse-start)
+            if is_abuse_installed; then
+                "${ABUSE_CORE_SCRIPT}" start
+            else
+                log_error "防滥用安全盾尚未配置。"
+            fi
+            ;;
+        abuse-stop)
+            if is_abuse_installed; then
+                "${ABUSE_CORE_SCRIPT}" stop
+            else
+                log_error "防滥用安全盾尚未配置。"
+            fi
+            ;;
+        16|abuse-whitelist)
+            shift
+            if is_abuse_installed; then
+                "${ABUSE_CORE_SCRIPT}" whitelist "$@"
+            else
+                log_error "防滥用安全盾尚未配置。"
+            fi
+            ;;
+        17|abuse-uninstall)
+            do_abuse_uninstall
+            ;;
         menu|--menu|"")
             while true; do
                 show_menu
@@ -1482,7 +2296,7 @@ main() {
             done
             ;;
         *)
-            echo "用法: $0 [1|install | 2|uninstall | 3|status | 4|update | 5|test <IP> | 6|whitelist | 8|qos-install | 9|qos-status | qos-start | qos-stop | 11|qos-uninstall]"
+            echo "用法: $0 [1|install | 2|uninstall | 3|status | 4|update | 5|test <IP> | 6|whitelist | 8|qos-install | 9|qos-status | 11|qos-uninstall | 12|abuse-install | 13|abuse-status | 14|abuse-logs | 16|abuse-whitelist | 17|abuse-uninstall]"
             echo "直接运行 '$0' 可进入全功能交互式菜单。"
             exit 1
             ;;
