@@ -193,17 +193,17 @@ setup_directories() {
 # 阻断动作: reject (推荐，TCP 立即返回 RST，UDP 返回不可达，客户端不卡死等待) 或 drop (静默丢弃)
 BLOCK_ACTION="reject"
 
-# IPv4 源 (均位于境外 CDN/服务器，防止节点在阻断大陆后无法更新)
+# IPv4 源 (基于中国大陆真实运营商 BGP 路由，避免误杀腾讯/阿里/字节海外机房 IP)
 IPV4_URLS=(
-    "https://www.ipdeny.com/ipblocks/data/countries/cn.zone"
-    "https://raw.githubusercontent.com/17mon/china_ip_list/master/china_ip_list.txt"
     "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt"
+    "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn.txt"
+    "https://raw.githubusercontent.com/misakaio/chnroutes2/master/chnroutes.txt"
 )
 
-# IPv6 源
+# IPv6 源 (优先使用中国大陆真实运营商 BGP 路由，ipdeny 仅作兜底备选)
 IPV6_URLS=(
-    "https://www.ipdeny.com/ipv6/ipaddresses/blocks/cn.zone"
     "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china6.txt"
+    "https://www.ipdeny.com/ipv6/ipaddresses/blocks/cn.zone"
 )
 
 # 最小有效条目数阈值 (避免拉取异常导致清空规则)
